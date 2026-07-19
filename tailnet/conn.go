@@ -35,6 +35,7 @@ import (
 	tslogger "tailscale.com/types/logger"
 	"tailscale.com/types/netlogtype"
 	"tailscale.com/types/netmap"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/capture"
@@ -129,6 +130,15 @@ type Options struct {
 	// DNSMatchDomain is the DNS suffix to use as a match domain. Only relevant for TUN connections that configure the
 	// OS DNS resolver.
 	DNSMatchDomain string
+
+	// HostForwardFilter, when set on a Conn running in netstack mode (no
+	// TUNDev), is consulted before an inbound tailnet flow that has no
+	// in-netstack listener is forwarded to a port on the local host.
+	// network is "tcp" or "udp". Returning false rejects the flow: TCP is
+	// answered with a RST and UDP is dropped. Listeners created with
+	// Conn.Listen are not affected. A nil filter forwards everything,
+	// preserving the previous behavior.
+	HostForwardFilter func(network string, src, dst netip.AddrPort) bool
 }
 
 // TelemetrySink allows tailnet.Conn to send network telemetry to the Coder
@@ -320,15 +330,16 @@ func NewConn(options *Options) (conn *Conn, err error) {
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
 	server := &Conn{
-		id:               uuid.New(),
-		closed:           make(chan struct{}),
-		logger:           options.Logger,
-		magicConn:        magicConn,
-		dialer:           dialer,
-		listeners:        map[listenKey]*listener{},
-		tunDevice:        sys.Tun.Get(),
-		netStack:         netStack,
-		wireguardMonitor: options.WireguardMonitor,
+		id:                uuid.New(),
+		closed:            make(chan struct{}),
+		logger:            options.Logger,
+		magicConn:         magicConn,
+		dialer:            dialer,
+		listeners:         map[listenKey]*listener{},
+		tunDevice:         sys.Tun.Get(),
+		netStack:          netStack,
+		hostForwardFilter: options.HostForwardFilter,
+		wireguardMonitor:  options.WireguardMonitor,
 		wireguardRouter: &router.Config{
 			LocalAddrs: options.Addresses,
 		},
@@ -373,6 +384,7 @@ func NewConn(options *Options) (conn *Conn, err error) {
 	server.magicConn.SetDERPForcedWebsocketCallback(nodeUp.setDERPForcedWebsocket)
 
 	netStack.GetTCPHandlerForFlow = server.forwardTCP
+	netStack.GetUDPHandlerForFlow = server.forwardUDP
 
 	err = netStack.Start(nil)
 	if err != nil {
@@ -445,19 +457,20 @@ type Conn struct {
 	closed chan struct{}
 	logger slog.Logger
 
-	dialer           *tsdial.Dialer
-	tunDevice        *tstun.Wrapper
-	configMaps       *configMaps
-	nodeUpdater      *nodeUpdater
-	netStack         *netstack.Impl
-	magicConn        *magicsock.Conn
-	wireguardMonitor *netmon.Monitor
-	wireguardRouter  *router.Config
-	wireguardEngine  wgengine.Engine
-	dnsConfigurator  dns.OSConfigurator
-	listeners        map[listenKey]*listener
-	clientType       proto.TelemetryEvent_ClientType
-	createdAt        time.Time
+	dialer            *tsdial.Dialer
+	tunDevice         *tstun.Wrapper
+	configMaps        *configMaps
+	nodeUpdater       *nodeUpdater
+	netStack          *netstack.Impl
+	hostForwardFilter func(network string, src, dst netip.AddrPort) bool
+	magicConn         *magicsock.Conn
+	wireguardMonitor  *netmon.Monitor
+	wireguardRouter   *router.Config
+	wireguardEngine   wgengine.Engine
+	dnsConfigurator   dns.OSConfigurator
+	listeners         map[listenKey]*listener
+	clientType        proto.TelemetryEvent_ClientType
+	createdAt         time.Time
 
 	telemetrySink TelemetrySink
 	// telemetryStore will be nil if telemetrySink is nil.
@@ -777,6 +790,12 @@ func (c *Conn) forwardTCP(src, dst netip.AddrPort) (handler func(net.Conn), opts
 	ln, ok := c.listeners[listenKey{"tcp", "", fmt.Sprint(dst.Port())}]
 	c.mutex.Unlock()
 	if !ok {
+		if c.hostForwardFilter != nil && !c.hostForwardFilter("tcp", src, dst) {
+			logger.Debug(context.Background(), "rejected inbound tcp flow to filtered host port")
+			// Intercepting with a nil handler makes netstack answer the
+			// flow with a RST instead of dialing the local host.
+			return nil, nil, true
+		}
 		return nil, nil, false
 	}
 	// See: https://github.com/tailscale/tailscale/blob/c7cea825aea39a00aca71ea02bab7266afc03e7c/wgengine/netstack/netstack.go#L888
@@ -801,6 +820,20 @@ func (c *Conn) forwardTCP(src, dst netip.AddrPort) (handler func(net.Conn), opts
 		}
 		_ = conn.Close()
 	}, opts, true
+}
+
+// forwardUDP is the netstack GetUDPHandlerForFlow hook. Netstack would
+// otherwise forward every inbound UDP flow without an in-netstack listener
+// to the same port on the local host; the filter lets embedders restrict
+// that the same way forwardTCP restricts TCP. Returning intercept with a
+// nil handler makes netstack drop the flow.
+func (c *Conn) forwardUDP(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
+	if c.hostForwardFilter != nil && !c.hostForwardFilter("udp", src, dst) {
+		c.logger.Named("udp").Debug(context.Background(), "dropped inbound udp flow to filtered host port",
+			slog.F("src", src.String()), slog.F("dst", dst.String()))
+		return nil, true
+	}
+	return nil, false
 }
 
 // SetConnStatsCallback sets a callback to be called after maxPeriod or
