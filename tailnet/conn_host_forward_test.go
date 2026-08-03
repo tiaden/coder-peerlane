@@ -299,7 +299,8 @@ func requireHostAcceptTimeout(t *testing.T, err error) {
 }
 
 func hostTCPPort(listener *net.TCPListener) uint16 {
-	return uint16(listener.Addr().(*net.TCPAddr).Port)
+	port := listener.Addr().(*net.TCPAddr).Port
+	return uint16(port) //nolint:gosec // Kernel-assigned ports fit in uint16.
 }
 
 func listenHostUDP(t *testing.T) *net.UDPConn {
@@ -314,7 +315,8 @@ func listenHostUDP(t *testing.T) *net.UDPConn {
 }
 
 func hostUDPPort(socket *net.UDPConn) uint16 {
-	return uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+	port := socket.LocalAddr().(*net.UDPAddr).Port
+	return uint16(port) //nolint:gosec // Kernel-assigned ports fit in uint16.
 }
 
 func assertUDPForwarded(
