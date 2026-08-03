@@ -34,6 +34,28 @@ import (
 
 const lostTimeout = 15 * time.Minute
 
+// PeerUpdateRejection identifies why a peer update was not applied.
+type PeerUpdateRejection string
+
+const (
+	PeerUpdateRejectionNone            PeerUpdateRejection = ""
+	PeerUpdateRejectionInvalidUpdate   PeerUpdateRejection = "invalid_update"
+	PeerUpdateRejectionInvalidID       PeerUpdateRejection = "invalid_id"
+	PeerUpdateRejectionMissingNode     PeerUpdateRejection = "missing_node"
+	PeerUpdateRejectionNoPreferredDERP PeerUpdateRejection = "no_preferred_derp"
+	PeerUpdateRejectionInvalidNode     PeerUpdateRejection = "invalid_node"
+	PeerUpdateRejectionUnknownPeer     PeerUpdateRejection = "unknown_peer"
+	PeerUpdateRejectionUnknownKind     PeerUpdateRejection = "unknown_kind"
+)
+
+// PeerUpdateResult reports whether one coordinator peer update was applied.
+type PeerUpdateResult struct {
+	ID        uuid.UUID
+	Kind      proto.CoordinateResponse_PeerUpdate_Kind
+	Applied   bool
+	Rejection PeerUpdateRejection
+}
+
 // CoderDNSSuffix is the default DNS suffix that we append to Coder DNS
 // records.
 const (
@@ -393,9 +415,16 @@ func (c *configMaps) filterLocked() *filter.Filter {
 
 // updatePeers handles protocol updates about peers from the coordinator.  c.L MUST NOT be held.
 func (c *configMaps) updatePeers(updates []*proto.CoordinateResponse_PeerUpdate) {
+	_ = c.applyPeerUpdates(updates)
+}
+
+// applyPeerUpdates handles protocol updates and reports the disposition of
+// each one. c.L MUST NOT be held.
+func (c *configMaps) applyPeerUpdates(updates []*proto.CoordinateResponse_PeerUpdate) []PeerUpdateResult {
 	status := c.status()
 	c.L.Lock()
 	defer c.L.Unlock()
+	results := make([]PeerUpdateResult, len(updates))
 
 	// Update all the lastHandshake values here. That way we don't have to
 	// worry about them being up-to-date when handling updates below, and it covers
@@ -408,14 +437,17 @@ func (c *configMaps) updatePeers(updates []*proto.CoordinateResponse_PeerUpdate)
 		}
 	}
 
-	for _, update := range updates {
-		if dirty := c.updatePeerLocked(update, status); dirty {
+	for i, update := range updates {
+		dirty, result := c.applyPeerUpdateLocked(update, status)
+		results[i] = result
+		if dirty {
 			c.netmapDirty = true
 		}
 	}
 	if c.netmapDirty {
 		c.Broadcast()
 	}
+	return results
 }
 
 // status requests a status update from the engine.
@@ -425,31 +457,55 @@ func (c *configMaps) status() *ipnstate.Status {
 	return sb.Status()
 }
 
-// updatePeerLocked processes a single update for a single peer. It is intended
-// as internal function since it returns whether or not the config is dirtied by
-// the update (instead of handling it directly like updatePeers).  c.L must be held.
-func (c *configMaps) updatePeerLocked(update *proto.CoordinateResponse_PeerUpdate, status *ipnstate.Status) (dirty bool) {
+// applyPeerUpdateLocked processes one peer update. c.L must be held.
+func (c *configMaps) applyPeerUpdateLocked(
+	update *proto.CoordinateResponse_PeerUpdate,
+	status *ipnstate.Status,
+) (dirty bool, result PeerUpdateResult) {
+	if update == nil {
+		c.logger.Critical(context.Background(), "received nil peer update")
+		result.Rejection = PeerUpdateRejectionInvalidUpdate
+		return false, result
+	}
+	result.Kind = update.Kind
 	id, err := uuid.FromBytes(update.Id)
 	if err != nil {
 		c.logger.Critical(context.Background(), "received update with bad id", slog.F("id", update.Id))
-		return false
+		result.Rejection = PeerUpdateRejectionInvalidID
+		return false, result
 	}
+	result.ID = id
 	logger := c.logger.With(slog.F("peer_id", id))
 	lc, peerOk := c.peers[id]
 	var node *tailcfg.Node
-	if update.Kind == proto.CoordinateResponse_PeerUpdate_NODE {
+	switch update.Kind {
+	case proto.CoordinateResponse_PeerUpdate_NODE:
+		if update.Node == nil {
+			logger.Warn(context.Background(), "node update is missing node")
+			result.Rejection = PeerUpdateRejectionMissingNode
+			return false, result
+		}
 		// If no preferred DERP is provided, we can't reach the node.
 		if update.Node.PreferredDerp == 0 {
 			logger.Warn(context.Background(), "no preferred DERP, peer update", slog.F("node_proto", update.Node))
-			return false
+			result.Rejection = PeerUpdateRejectionNoPreferredDERP
+			return false, result
 		}
 		node, err = c.protoNodeToTailcfg(update.Node)
 		if err != nil {
 			logger.Critical(context.Background(), "failed to convert proto node to tailcfg", slog.F("node_proto", update.Node))
-			return false
+			result.Rejection = PeerUpdateRejectionInvalidNode
+			return false, result
 		}
 		logger = logger.With(slog.F("key_id", node.Key.ShortString()), slog.F("node", node))
 		node.KeepAlive = c.nodeKeepalive(lc, status, node)
+	case proto.CoordinateResponse_PeerUpdate_READY_FOR_HANDSHAKE,
+		proto.CoordinateResponse_PeerUpdate_DISCONNECTED,
+		proto.CoordinateResponse_PeerUpdate_LOST:
+	default:
+		logger.Warn(context.Background(), "unknown peer update", slog.F("kind", update.Kind))
+		result.Rejection = PeerUpdateRejectionUnknownKind
+		return false, result
 	}
 	switch {
 	case !peerOk && update.Kind == proto.CoordinateResponse_PeerUpdate_NODE:
@@ -466,7 +522,8 @@ func (c *configMaps) updatePeerLocked(update *proto.CoordinateResponse_PeerUpdat
 		}
 		c.peers[id] = lc
 		logger.Debug(context.Background(), "adding new peer")
-		return lc.validForWireguard()
+		result.Applied = true
+		return lc.validForWireguard(), result
 	case peerOk && update.Kind == proto.CoordinateResponse_PeerUpdate_NODE:
 		// update
 		if lc.node != nil {
@@ -486,7 +543,8 @@ func (c *configMaps) updatePeerLocked(update *proto.CoordinateResponse_PeerUpdat
 			logger.Debug(context.Background(), "setting ready for handshake timeout")
 		}
 		logger.Debug(context.Background(), "node update to existing peer", slog.F("dirty", dirty))
-		return dirty
+		result.Applied = true
+		return dirty, result
 	case peerOk && update.Kind == proto.CoordinateResponse_PeerUpdate_READY_FOR_HANDSHAKE:
 		dirty := !lc.readyForHandshake
 		lc.readyForHandshake = true
@@ -500,7 +558,8 @@ func (c *configMaps) updatePeerLocked(update *proto.CoordinateResponse_PeerUpdat
 		}
 		logger.Debug(context.Background(), "peer ready for handshake")
 		// only force a reconfig if the node populated
-		return dirty && lc.node != nil
+		result.Applied = true
+		return dirty && lc.node != nil, result
 	case !peerOk && update.Kind == proto.CoordinateResponse_PeerUpdate_READY_FOR_HANDSHAKE:
 		// When we receive a READY_FOR_HANDSHAKE for a peer we don't know about,
 		// we create a peerLifecycle with the peerID and set readyForHandshake
@@ -512,25 +571,30 @@ func (c *configMaps) updatePeerLocked(update *proto.CoordinateResponse_PeerUpdat
 			readyForHandshake: true,
 		}
 		c.peers[id] = lc
-		return false
+		result.Applied = true
+		return false, result
 	case !peerOk:
 		// disconnected or lost, but we don't have the node. No op
 		logger.Debug(context.Background(), "skipping update for peer we don't recognize")
-		return false
+		result.Rejection = PeerUpdateRejectionUnknownPeer
+		return false, result
 	case update.Kind == proto.CoordinateResponse_PeerUpdate_DISCONNECTED:
 		lc.resetLostTimer()
 		delete(c.peers, id)
 		logger.Debug(context.Background(), "disconnected peer")
-		return true
+		result.Applied = true
+		return true, result
 	case update.Kind == proto.CoordinateResponse_PeerUpdate_LOST:
 		lc.lost = true
 		lc.setLostTimer(c)
 		logger.Debug(context.Background(), "marked peer lost")
 		// marking a node lost doesn't change anything right now, so dirty=false
-		return false
+		result.Applied = true
+		return false, result
 	default:
-		logger.Warn(context.Background(), "unknown peer update", slog.F("kind", update.Kind))
-		return false
+		logger.Warn(context.Background(), "peer update was not applied", slog.F("kind", update.Kind))
+		result.Rejection = PeerUpdateRejectionInvalidUpdate
+		return false, result
 	}
 }
 

@@ -277,6 +277,21 @@ func TestConn_PreferredDERP(t *testing.T) {
 	}
 }
 
+func TestApplyPeerUpdatesClosed(t *testing.T) {
+	t.Parallel()
+
+	conn, err := tailnet.NewConn(&tailnet.Options{
+		Addresses: []netip.Prefix{tailnet.TailscaleServicePrefix.RandomPrefix()},
+		Logger:    testutil.Logger(t),
+	})
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+
+	results, err := conn.ApplyPeerUpdates(nil)
+	require.ErrorIs(t, err, tailnet.ErrConnClosed)
+	require.Nil(t, results)
+}
+
 // TestConn_UpdateDERP tests that when update the DERP map we pick a new
 // preferred DERP server and new connections can be made from clients.
 func TestConn_UpdateDERP(t *testing.T) {

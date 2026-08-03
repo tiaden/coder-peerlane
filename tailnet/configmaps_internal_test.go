@@ -2,6 +2,7 @@ package tailnet
 
 import (
 	"context"
+	"encoding/binary"
 	"net/netip"
 	"sync"
 	"testing"
@@ -10,10 +11,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	gproto "google.golang.org/protobuf/proto"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/dns"
+	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/dnsname"
@@ -21,6 +25,8 @@ import (
 	"tailscale.com/wgengine/router"
 	"tailscale.com/wgengine/wgcfg"
 
+	"cdr.dev/slog/v3"
+	"cdr.dev/slog/v3/sloggers/slogtest"
 	"github.com/coder/coder/v2/tailnet/proto"
 	"github.com/coder/coder/v2/testutil"
 	"github.com/coder/quartz"
@@ -183,6 +189,143 @@ func TestConfigMaps_updatePeers_new(t *testing.T) {
 		uut.close()
 	}()
 	_ = testutil.TryReceive(ctx, t, done)
+}
+
+func TestApplyPeerUpdates(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	fEng := newFakeEngineConfigurable()
+	uut := newConfigMaps(
+		slogtest.Make(t, &slogtest.Options{IgnoreErrors: true}).Leveled(slog.LevelDebug),
+		fEng,
+		tailcfg.NodeID(5),
+		key.NewNode(),
+		key.NewDisco().Public(),
+		CoderDNSSuffixFQDN,
+	)
+	uut.clock = quartz.NewMock(t)
+
+	peerID := uuid.New()
+	peerNode, err := NodeToProto(newTestNode(1))
+	require.NoError(t, err)
+	updatedPeerNode, err := NodeToProto(newTestNode(1))
+	require.NoError(t, err)
+	updatedPeerNode.Endpoints = []string{"192.168.0.56"}
+	zeroDERPNode := gproto.Clone(peerNode).(*proto.Node)
+	zeroDERPNode.PreferredDerp = 0
+	invalidNode := gproto.Clone(peerNode).(*proto.Node)
+	invalidNode.Key = []byte{1}
+	readyPeerID := uuid.New()
+	unknownPeerID := uuid.New()
+	missingNodeID := uuid.New()
+	zeroDERPID := uuid.New()
+	invalidNodeID := uuid.New()
+	unknownKindID := uuid.New()
+
+	updates := []*proto.CoordinateResponse_PeerUpdate{
+		nil,
+		{Id: []byte{1}, Kind: proto.CoordinateResponse_PeerUpdate_NODE, Node: peerNode},
+		{Id: missingNodeID[:], Kind: proto.CoordinateResponse_PeerUpdate_NODE},
+		{Id: zeroDERPID[:], Kind: proto.CoordinateResponse_PeerUpdate_NODE, Node: zeroDERPNode},
+		{Id: invalidNodeID[:], Kind: proto.CoordinateResponse_PeerUpdate_NODE, Node: invalidNode},
+		{Id: peerID[:], Kind: proto.CoordinateResponse_PeerUpdate_NODE, Node: peerNode},
+		{Id: peerID[:], Kind: proto.CoordinateResponse_PeerUpdate_NODE, Node: updatedPeerNode},
+		{Id: peerID[:], Kind: proto.CoordinateResponse_PeerUpdate_READY_FOR_HANDSHAKE},
+		{Id: peerID[:], Kind: proto.CoordinateResponse_PeerUpdate_LOST},
+		{Id: peerID[:], Kind: proto.CoordinateResponse_PeerUpdate_DISCONNECTED},
+		{Id: readyPeerID[:], Kind: proto.CoordinateResponse_PeerUpdate_READY_FOR_HANDSHAKE},
+		{Id: unknownPeerID[:], Kind: proto.CoordinateResponse_PeerUpdate_LOST},
+		{Id: unknownKindID[:], Kind: proto.CoordinateResponse_PeerUpdate_Kind(99)},
+	}
+
+	go func() {
+		<-fEng.status
+		fEng.statusDone <- struct{}{}
+	}()
+	results := uut.applyPeerUpdates(updates)
+	require.Len(t, results, len(updates))
+
+	require.False(t, results[0].Applied)
+	require.Equal(t, PeerUpdateRejectionInvalidUpdate, results[0].Rejection)
+	require.False(t, results[1].Applied)
+	require.Equal(t, PeerUpdateRejectionInvalidID, results[1].Rejection)
+	require.False(t, results[2].Applied)
+	require.Equal(t, PeerUpdateRejectionMissingNode, results[2].Rejection)
+	require.False(t, results[3].Applied)
+	require.Equal(t, PeerUpdateRejectionNoPreferredDERP, results[3].Rejection)
+	require.False(t, results[4].Applied)
+	require.Equal(t, PeerUpdateRejectionInvalidNode, results[4].Rejection)
+
+	for _, index := range []int{5, 6, 7, 8, 9, 10} {
+		require.True(t, results[index].Applied, "result %d", index)
+		require.Equal(t, PeerUpdateRejectionNone, results[index].Rejection)
+	}
+	require.Equal(t, peerID, results[5].ID)
+	require.Equal(t, proto.CoordinateResponse_PeerUpdate_NODE, results[5].Kind)
+	require.Equal(t, readyPeerID, results[10].ID)
+	require.Equal(t, proto.CoordinateResponse_PeerUpdate_READY_FOR_HANDSHAKE, results[10].Kind)
+
+	require.False(t, results[11].Applied)
+	require.Equal(t, PeerUpdateRejectionUnknownPeer, results[11].Rejection)
+	require.False(t, results[12].Applied)
+	require.Equal(t, PeerUpdateRejectionUnknownKind, results[12].Rejection)
+
+	_ = testutil.TryReceive(ctx, t, fEng.setNetworkMap)
+	_ = testutil.TryReceive(ctx, t, fEng.reconfig)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		uut.close()
+	}()
+	testutil.TryReceive(ctx, t, done)
+}
+
+func BenchmarkPeerTrafficGate(b *testing.B) {
+	source := netip.MustParseAddr("fd7a:115c:a1e0::1")
+	destination := netip.MustParseAddr("fd7a:115c:a1e0::2")
+	tcp := make([]byte, 24)
+	binary.BigEndian.PutUint16(tcp[0:2], 1234)
+	binary.BigEndian.PutUint16(tcp[2:4], 443)
+	tcp[12] = 5 << 4
+	tcp[13] = byte(packet.TCPAck)
+	var parsed packet.Parsed
+	parsed.Decode(packet.Generate(packet.IP6Header{
+		IPProto: ipproto.TCP,
+		Src:     source,
+		Dst:     destination,
+	}, tcp))
+	filterPacket := chainPeerTrafficFilter(
+		func(traffic PeerTraffic) bool {
+			return traffic.Direction == PeerTrafficOutbound &&
+				traffic.Protocol == ipproto.TCP &&
+				traffic.Source == netip.AddrPortFrom(source, 1234) &&
+				traffic.Destination == netip.AddrPortFrom(destination, 443) &&
+				traffic.TCPFlags == packet.TCPAck &&
+				traffic.TransportPayloadLength == 4
+		},
+		PeerTrafficOutbound,
+		nil,
+	)
+
+	b.Run("Serial", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if response := filterPacket(&parsed, nil); response != filter.Accept {
+				b.Fatalf("gate returned %v", response)
+			}
+		}
+	})
+	b.Run("Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if response := filterPacket(&parsed, nil); response != filter.Accept {
+					b.Errorf("gate returned %v", response)
+				}
+			}
+		})
+	})
 }
 
 func TestConfigMaps_updatePeers_new_waitForHandshake_neverConfigures(t *testing.T) {

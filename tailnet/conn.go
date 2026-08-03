@@ -27,10 +27,12 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
+	"tailscale.com/net/packet"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	tslogger "tailscale.com/types/logger"
 	"tailscale.com/types/netlogtype"
@@ -39,6 +41,7 @@ import (
 	"tailscale.com/util/dnsname"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/capture"
+	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/magicsock"
 	"tailscale.com/wgengine/netstack"
 	"tailscale.com/wgengine/router"
@@ -48,7 +51,13 @@ import (
 	"github.com/coder/coder/v2/tailnet/proto"
 )
 
-var ErrConnClosed = xerrors.New("connection closed")
+var (
+	// ErrConnClosed is returned when an operation requires an open connection.
+	ErrConnClosed = xerrors.New("connection closed")
+	// ErrPeerTrafficGateUnsupported means the selected Tailscale dependency
+	// cannot gate packets injected by its internal networking stack.
+	ErrPeerTrafficGateUnsupported = xerrors.New("peer traffic gate requires injected outbound filter support")
+)
 
 const (
 	WorkspaceAgentSSHPort             = 1
@@ -64,6 +73,30 @@ const (
 // With this disabled, you still get a lot of output if you have a valid logger
 // with the debug level enabled.
 const EnvMagicsockDebugLogging = "CODER_MAGICSOCK_DEBUG_LOGGING"
+
+// PeerTrafficDirection identifies which way a packet crosses the local
+// WireGuard boundary.
+type PeerTrafficDirection uint8
+
+const (
+	PeerTrafficDirectionUnknown PeerTrafficDirection = iota
+	PeerTrafficInbound
+	PeerTrafficOutbound
+)
+
+// PeerTraffic contains value-only metadata copied from a transient packet.
+type PeerTraffic struct {
+	Direction              PeerTrafficDirection
+	Protocol               ipproto.Proto
+	Source                 netip.AddrPort
+	Destination            netip.AddrPort
+	TCPFlags               packet.TCPFlag
+	TransportPayloadLength int
+}
+
+// PeerTrafficGate returns whether peer application traffic may cross the
+// local WireGuard boundary. Calls may occur concurrently and must not block.
+type PeerTrafficGate func(PeerTraffic) bool
 
 func init() {
 	// Globally disable network namespacing. All networking happens in
@@ -139,6 +172,12 @@ type Options struct {
 	// Conn.Listen are not affected. A nil filter forwards everything,
 	// preserving the previous behavior.
 	HostForwardFilter func(network string, src, dst netip.AddrPort) bool
+
+	// PeerTrafficGate, when set, synchronously filters decrypted inbound,
+	// ordinary outbound, and internally injected outbound peer application
+	// traffic. The callback must not block. A nil gate preserves existing
+	// behavior.
+	PeerTrafficGate PeerTrafficGate
 }
 
 // TelemetrySink allows tailnet.Conn to send network telemetry to the Coder
@@ -236,6 +275,15 @@ func NewConn(options *Options) (conn *Conn, err error) {
 		}
 	}()
 	wireguardEngine.InstallCaptureHook(options.CaptureHook)
+	tunDevice := sys.Tun.Get()
+	var injectedFilterSetter injectedOutboundFilterSetter
+	if options.PeerTrafficGate != nil {
+		var ok bool
+		injectedFilterSetter, ok = any(tunDevice).(injectedOutboundFilterSetter)
+		if !ok {
+			return nil, ErrPeerTrafficGateUnsupported
+		}
+	}
 	if options.TUNDev == nil {
 		dialer.UseNetstackForIP = func(ip netip.Addr) bool {
 			_, ok := wireguardEngine.PeerForIP(ip)
@@ -279,7 +327,7 @@ func NewConn(options *Options) (conn *Conn, err error) {
 
 	netStack, err := netstack.Create(
 		Logger(options.Logger.Named("net.netstack")),
-		sys.Tun.Get(),
+		tunDevice,
 		wireguardEngine,
 		magicConn,
 		dialer,
@@ -287,6 +335,9 @@ func NewConn(options *Options) (conn *Conn, err error) {
 	)
 	if err != nil {
 		return nil, xerrors.Errorf("create netstack: %w", err)
+	}
+	if options.PeerTrafficGate != nil {
+		installPeerTrafficGate(tunDevice, injectedFilterSetter, options.PeerTrafficGate)
 	}
 
 	if options.TUNDev == nil {
@@ -336,7 +387,7 @@ func NewConn(options *Options) (conn *Conn, err error) {
 		magicConn:         magicConn,
 		dialer:            dialer,
 		listeners:         map[listenKey]*listener{},
-		tunDevice:         sys.Tun.Get(),
+		tunDevice:         tunDevice,
 		netStack:          netStack,
 		hostForwardFilter: options.HostForwardFilter,
 		wireguardMonitor:  options.WireguardMonitor,
@@ -392,6 +443,73 @@ func NewConn(options *Options) (conn *Conn, err error) {
 	}
 
 	return server, nil
+}
+
+type injectedOutboundFilterSetter interface {
+	SetInjectedOutboundFilter(tstun.FilterFunc)
+}
+
+func installPeerTrafficGate(
+	tunDevice *tstun.Wrapper,
+	injectedFilterSetter injectedOutboundFilterSetter,
+	gate PeerTrafficGate,
+) {
+	// Tailscale retains a historical misspelling in this exported field.
+	// spellchecker:ignore-next-line
+	tunDevice.PostFilterPacketInboundFromWireGaurd = chainPeerTrafficFilter(
+		gate,
+		PeerTrafficInbound,
+		// Preserve the filter installed by netstack on the same upstream field.
+		// spellchecker:ignore-next-line
+		tunDevice.PostFilterPacketInboundFromWireGaurd,
+	)
+	tunDevice.PostFilterPacketOutboundToWireGuard = chainPeerTrafficFilter(
+		gate,
+		PeerTrafficOutbound,
+		tunDevice.PostFilterPacketOutboundToWireGuard,
+	)
+	injectedFilterSetter.SetInjectedOutboundFilter(chainPeerTrafficFilter(
+		gate,
+		PeerTrafficOutbound,
+		nil,
+	))
+}
+
+func chainPeerTrafficFilter(
+	gate PeerTrafficGate,
+	direction PeerTrafficDirection,
+	next tstun.FilterFunc,
+) tstun.FilterFunc {
+	return func(parsed *packet.Parsed, tunDevice *tstun.Wrapper) filter.Response {
+		if parsed.IPProto != ipproto.TSMP && !gate(peerTrafficFromPacket(direction, parsed)) {
+			return filter.DropSilently
+		}
+		if next != nil {
+			return next(parsed, tunDevice)
+		}
+		return filter.Accept
+	}
+}
+
+func peerTrafficFromPacket(direction PeerTrafficDirection, parsed *packet.Parsed) PeerTraffic {
+	traffic := PeerTraffic{
+		Direction: direction,
+		Protocol:  parsed.IPProto,
+	}
+	if (parsed.IPVersion != 4 && parsed.IPVersion != 6) || parsed.IPProto == ipproto.Unknown {
+		return traffic
+	}
+	traffic.Source = netip.AddrPortFrom(parsed.Src.Addr(), 0)
+	traffic.Destination = netip.AddrPortFrom(parsed.Dst.Addr(), 0)
+	if parsed.IPProto == ipproto.TCP || parsed.IPProto == ipproto.UDP {
+		traffic.Source = parsed.Src
+		traffic.Destination = parsed.Dst
+	}
+	if parsed.IPProto == ipproto.TCP {
+		traffic.TCPFlags = parsed.TCPFlags
+	}
+	traffic.TransportPayloadLength = len(parsed.Payload())
+	return traffic
 }
 
 // A FQDN to be mapped to `tsaddr.CoderServiceIPv6`. This address can be used
@@ -555,11 +673,17 @@ func (c *Conn) SetDERPRegionDialer(dialer func(ctx context.Context, region *tail
 // UpdatePeers connects with a set of peers. This can be constantly updated,
 // and peers will continually be reconnected as necessary.
 func (c *Conn) UpdatePeers(updates []*proto.CoordinateResponse_PeerUpdate) error {
+	_, err := c.ApplyPeerUpdates(updates)
+	return err
+}
+
+// ApplyPeerUpdates connects with a set of peers and reports the disposition of
+// each update.
+func (c *Conn) ApplyPeerUpdates(updates []*proto.CoordinateResponse_PeerUpdate) ([]PeerUpdateResult, error) {
 	if c.isClosed() {
-		return ErrConnClosed
+		return nil, ErrConnClosed
 	}
-	c.configMaps.updatePeers(updates)
-	return nil
+	return c.configMaps.applyPeerUpdates(updates), nil
 }
 
 // SetAllPeersLost marks all peers lost; typically used when we disconnect from a coordinator.
