@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -64,6 +65,448 @@ type CoordinatorClient interface {
 	Close() error
 	Send(*proto.CoordinateRequest) error
 	Recv() (*proto.CoordinateResponse, error)
+}
+
+const (
+	// CoordinateSendWatchdog bounds one complete coordinate-stream send,
+	// including time spent waiting for the shared send mutex.
+	CoordinateSendWatchdog = 30 * time.Second
+	// AuthorityChallengeCadence controls challenge production after the
+	// immediate challenge at attempt start.
+	AuthorityChallengeCadence = 10 * time.Second
+)
+
+var (
+	// ErrAuthoritySnapshotUnavailable indicates that an authority owner did
+	// not accept an initial snapshot before its derived attempt deadline.
+	ErrAuthoritySnapshotUnavailable = xerrors.New("authority snapshot unavailable")
+	// ErrCoordinationSendTimeout indicates that a whole coordinate send did
+	// not complete before its watchdog expired.
+	ErrCoordinationSendTimeout = xerrors.New("coordinate send watchdog expired")
+	// ErrCoordinationAttemptClosed indicates that a send was rejected because
+	// its coordination attempt was no longer running.
+	ErrCoordinationAttemptClosed = xerrors.New("coordination attempt closed")
+	// ErrCoordinationShutdownTimeout indicates that intentional shutdown
+	// escalated to a hard transport close.
+	ErrCoordinationShutdownTimeout = xerrors.New("coordination shutdown escalation")
+)
+
+// CoordinationAttemptAborter aborts one coordination attempt. Abort is
+// idempotent and never waits for a coordinate send to release its mutex.
+type CoordinationAttemptAborter interface {
+	Abort(error)
+}
+
+// CoordinationAttemptLifecycle receives attempt boundaries for a
+// coordinatee that retains state across control reconnects.
+type CoordinationAttemptLifecycle interface {
+	CoordinationAttemptStarted(CoordinationAttemptAborter)
+	CoordinationAttemptFinished()
+}
+
+// AuthorityChallengeOwner creates challenges and applies snapshots in
+// response-stream order. ApplyAuthoritySnapshot reports whether the snapshot
+// was accepted by the owner.
+type AuthorityChallengeOwner interface {
+	CreateAuthorityChallenge() (*proto.CoordinateRequest_AuthorityChallenge, error)
+	ApplyAuthoritySnapshot(*proto.CoordinateResponse_AuthoritySnapshot) bool
+}
+
+// CoordinationAttemptResultKind classifies an observed attempt termination.
+type CoordinationAttemptResultKind string
+
+const (
+	// CoordinationAttemptResultGraceful means intentional shutdown sent a
+	// Disconnect and then observed a clean remote close.
+	CoordinationAttemptResultGraceful CoordinationAttemptResultKind = "graceful"
+	// CoordinationAttemptResultNetwork means an observed transport or stream
+	// failure ended the attempt.
+	CoordinationAttemptResultNetwork CoordinationAttemptResultKind = "network"
+	// CoordinationAttemptResultIndeterminate means a local bound or explicit
+	// abort ended the attempt without proving remote delivery.
+	CoordinationAttemptResultIndeterminate CoordinationAttemptResultKind = "indeterminate"
+)
+
+// CoordinationAttemptResult describes the observed terminal state of one
+// coordination attempt.
+type CoordinationAttemptResult struct {
+	Kind CoordinationAttemptResultKind
+	Err  error
+}
+
+// CoordinationAttemptObserver receives one result after response cleanup has
+// completed and before retry readiness is published.
+type CoordinationAttemptObserver interface {
+	ObserveCoordinationAttempt(CoordinationAttemptResult)
+}
+
+type coordinationAttemptState uint32
+
+const (
+	coordinationAttemptRunning coordinationAttemptState = iota
+	coordinationAttemptAborting
+	coordinationAttemptClosed
+)
+
+type coordinateSendState uint32
+
+const (
+	coordinateSendPending coordinateSendState = iota
+	coordinateSendCompleted
+	coordinateSendExpired
+)
+
+type coordinationAttempt struct {
+	client       CoordinatorClient
+	closer       io.Closer
+	streamCloser *controlProtocolCloser
+	clock        quartz.Clock
+	sendWatchdog time.Duration
+
+	sendMu       sync.Mutex
+	state        atomic.Uint32
+	closeStarted atomic.Bool
+
+	mu                  sync.Mutex
+	causes              []error
+	responseCause       error
+	responseLoopJoined  bool
+	transportCloseDone  bool
+	gracefulStarted     bool
+	gracefulSendPending bool
+	disconnectSent      bool
+	sendExpired         bool
+	finishing           bool
+	abortPublished      bool
+	lifecycle           CoordinationAttemptLifecycle
+	observer            CoordinationAttemptObserver
+	result              CoordinationAttemptResult
+	waitErr             error
+	waitCh              chan error
+	doneCh              chan struct{}
+	abortCh             chan struct{}
+}
+
+var (
+	_ CoordinatorClient          = (*coordinationAttempt)(nil)
+	_ CoordinationAttemptAborter = (*coordinationAttempt)(nil)
+)
+
+func newCoordinationAttempt(
+	client CoordinatorClient,
+	closer io.Closer,
+	clock quartz.Clock,
+	sendWatchdog time.Duration,
+) *coordinationAttempt {
+	streamCloser := newControlProtocolCloser(client)
+	if closer == nil {
+		closer = streamCloser
+	}
+	return &coordinationAttempt{
+		client:       client,
+		closer:       closer,
+		streamCloser: streamCloser,
+		clock:        clock,
+		sendWatchdog: sendWatchdog,
+		waitCh:       make(chan error, 1),
+		doneCh:       make(chan struct{}),
+		abortCh:      make(chan struct{}),
+	}
+}
+
+func (a *coordinationAttempt) Close() error {
+	return a.streamCloser.Close()
+}
+
+func (a *coordinationAttempt) Recv() (*proto.CoordinateResponse, error) {
+	return a.client.Recv()
+}
+
+func (a *coordinationAttempt) Send(request *proto.CoordinateRequest) error {
+	var winner atomic.Uint32
+	timer := a.clock.AfterFunc(a.sendWatchdog, func() {
+		if !winner.CompareAndSwap(
+			uint32(coordinateSendPending),
+			uint32(coordinateSendExpired),
+		) {
+			return
+		}
+		a.mu.Lock()
+		a.sendExpired = true
+		a.mu.Unlock()
+		a.Abort(ErrCoordinationSendTimeout)
+	}, "coordinationAttempt", "sendWatchdog")
+	defer timer.Stop()
+
+	if err := a.runningError(); err != nil {
+		winner.CompareAndSwap(
+			uint32(coordinateSendPending),
+			uint32(coordinateSendCompleted),
+		)
+		return err
+	}
+
+	a.sendMu.Lock()
+	defer a.sendMu.Unlock()
+	if err := a.runningError(); err != nil {
+		winner.CompareAndSwap(
+			uint32(coordinateSendPending),
+			uint32(coordinateSendCompleted),
+		)
+		return err
+	}
+
+	err := a.client.Send(request)
+	completed := winner.CompareAndSwap(
+		uint32(coordinateSendPending),
+		uint32(coordinateSendCompleted),
+	)
+	if err != nil {
+		a.Abort(err)
+	}
+	if !completed {
+		return errors.Join(ErrCoordinationSendTimeout, err)
+	}
+	if err != nil {
+		return err
+	}
+	return a.runningError()
+}
+
+func (a *coordinationAttempt) runningError() error {
+	if coordinationAttemptState(a.state.Load()) == coordinationAttemptRunning {
+		return nil
+	}
+	if err := a.cause(); err != nil {
+		return err
+	}
+	return ErrCoordinationAttemptClosed
+}
+
+func (a *coordinationAttempt) Abort(err error) {
+	if err == nil {
+		err = ErrCoordinationAttemptClosed
+	}
+	a.mu.Lock()
+	state := coordinationAttemptState(a.state.Load())
+	if state == coordinationAttemptClosed || a.finishing {
+		a.mu.Unlock()
+		return
+	}
+	if state == coordinationAttemptRunning {
+		a.state.Store(uint32(coordinationAttemptAborting))
+		a.publishAbortLocked()
+		a.causes = append(a.causes, err)
+	}
+	a.mu.Unlock()
+
+	if a.closeStarted.CompareAndSwap(false, true) {
+		closeErr := a.closer.Close()
+		if closer, ok := a.closer.(*controlProtocolCloser); ok {
+			select {
+			case <-closer.Done():
+				a.transportCloseFinished(closer.Err())
+			default:
+				go func() {
+					<-closer.Done()
+					a.transportCloseFinished(closer.Err())
+				}()
+			}
+			return
+		}
+		a.transportCloseFinished(closeErr)
+	}
+}
+
+func (a *coordinationAttempt) transportCloseFinished(err error) {
+	a.mu.Lock()
+	if err != nil {
+		a.causes = append(a.causes, xerrors.Errorf("close control transport: %w", err))
+	}
+	a.transportCloseDone = true
+	a.mu.Unlock()
+	a.finishIfReady()
+}
+
+func (a *coordinationAttempt) publishAbortLocked() {
+	if a.abortPublished {
+		return
+	}
+	a.abortPublished = true
+	close(a.abortCh)
+}
+
+func (a *coordinationAttempt) cause() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return errors.Join(a.causes...)
+}
+
+func (a *coordinationAttempt) setLifecycle(lifecycle CoordinationAttemptLifecycle) {
+	a.mu.Lock()
+	a.lifecycle = lifecycle
+	a.mu.Unlock()
+	if lifecycle != nil {
+		lifecycle.CoordinationAttemptStarted(a)
+	}
+}
+
+func (a *coordinationAttempt) setObserver(observer CoordinationAttemptObserver) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.observer = observer
+}
+
+func (a *coordinationAttempt) startGraceful() bool {
+	if coordinationAttemptState(a.state.Load()) != coordinationAttemptRunning {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.responseLoopJoined || coordinationAttemptState(a.state.Load()) != coordinationAttemptRunning {
+		return false
+	}
+	a.gracefulStarted = true
+	a.gracefulSendPending = true
+	return true
+}
+
+func (a *coordinationAttempt) gracefulSendFinished(err error) {
+	a.mu.Lock()
+	a.gracefulSendPending = false
+	a.disconnectSent = err == nil
+	a.mu.Unlock()
+	if err != nil {
+		a.Abort(err)
+	}
+	a.finishIfReady()
+}
+
+func (a *coordinationAttempt) responseTerminated(err error) {
+	a.mu.Lock()
+	if a.responseCause == nil {
+		a.responseCause = err
+	}
+	graceful := a.gracefulStarted && errors.Is(err, io.EOF)
+	a.mu.Unlock()
+	if !graceful {
+		a.Abort(err)
+	}
+}
+
+func (a *coordinationAttempt) responseJoined() {
+	a.mu.Lock()
+	a.responseLoopJoined = true
+	a.mu.Unlock()
+	a.finishIfReady()
+}
+
+func (a *coordinationAttempt) finishIfReady() {
+	a.mu.Lock()
+	state := coordinationAttemptState(a.state.Load())
+	ready := a.responseLoopJoined &&
+		!a.gracefulSendPending &&
+		(state != coordinationAttemptAborting || a.transportCloseDone)
+	if !ready || a.finishing {
+		a.mu.Unlock()
+		return
+	}
+	a.finishing = true
+	if state == coordinationAttemptRunning {
+		a.state.Store(uint32(coordinationAttemptAborting))
+		a.publishAbortLocked()
+	}
+	cause := errors.Join(a.causes...)
+	result := CoordinationAttemptResult{
+		Kind: CoordinationAttemptResultNetwork,
+		Err:  cause,
+	}
+	if a.gracefulStarted &&
+		a.disconnectSent &&
+		errors.Is(a.responseCause, io.EOF) &&
+		cause == nil {
+		result.Kind = CoordinationAttemptResultGraceful
+	} else if a.sendExpired ||
+		errors.Is(cause, ErrAuthoritySnapshotUnavailable) ||
+		errors.Is(cause, ErrCoordinationShutdownTimeout) {
+		result.Kind = CoordinationAttemptResultIndeterminate
+	}
+	if result.Err == nil && result.Kind != CoordinationAttemptResultGraceful {
+		result.Err = a.responseCause
+	}
+	lifecycle := a.lifecycle
+	observer := a.observer
+	a.result = result
+	a.waitErr = result.Err
+	if a.waitErr == nil {
+		a.waitErr = a.responseCause
+	}
+	waitErr := a.waitErr
+	a.state.Store(uint32(coordinationAttemptClosed))
+	a.mu.Unlock()
+
+	if lifecycle != nil {
+		lifecycle.CoordinationAttemptFinished()
+	}
+	if observer != nil {
+		observer.ObserveCoordinationAttempt(result)
+	}
+	a.waitCh <- waitErr
+	close(a.doneCh)
+}
+
+func (a *coordinationAttempt) Wait() <-chan error {
+	return a.waitCh
+}
+
+func (a *coordinationAttempt) resultError() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.result.Err
+}
+
+func (a *coordinationAttempt) resultValue() CoordinationAttemptResult {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.result
+}
+
+type controlProtocolCloser struct {
+	started atomic.Bool
+	closer  io.Closer
+	done    chan struct{}
+
+	mu  sync.Mutex
+	err error
+}
+
+func newControlProtocolCloser(closer io.Closer) *controlProtocolCloser {
+	return &controlProtocolCloser{
+		closer: closer,
+		done:   make(chan struct{}),
+	}
+}
+
+func (c *controlProtocolCloser) Close() error {
+	if !c.started.CompareAndSwap(false, true) {
+		return nil
+	}
+	err := c.closer.Close()
+	c.mu.Lock()
+	c.err = err
+	c.mu.Unlock()
+	close(c.done)
+	return err
+}
+
+func (c *controlProtocolCloser) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *controlProtocolCloser) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
 }
 
 // A CoordinationController accepts connections to the control plane, and handles the Coordination
@@ -165,6 +608,10 @@ type BasicCoordinationController struct {
 	// Direction labels the connection layer (server_to_agent,
 	// agent_to_client, client_to_server) for disconnect logs.
 	Direction codersdk.ConnectionDirection
+
+	attemptLifecycle CoordinationAttemptLifecycle
+	challengeOwner   AuthorityChallengeOwner
+	attemptObserver  CoordinationAttemptObserver
 }
 
 // New satisfies the method on the CoordinationController interface
@@ -174,16 +621,29 @@ func (c *BasicCoordinationController) New(client CoordinatorClient) CloserWaiter
 
 // NewCoordination creates a BasicCoordination
 func (c *BasicCoordinationController) NewCoordination(client CoordinatorClient) *BasicCoordination {
-	b := &BasicCoordination{
-		logger:       c.Logger,
-		errChan:      make(chan error, 1),
-		coordinatee:  c.Coordinatee,
-		client:       client,
-		respLoopDone: make(chan struct{}),
-		sendAcks:     c.SendAcks,
-		initiator:    c.Initiator,
-		direction:    c.Direction,
+	attempt, ok := client.(*coordinationAttempt)
+	if !ok {
+		attempt = newCoordinationAttempt(
+			client,
+			nil,
+			quartz.NewReal(),
+			CoordinateSendWatchdog,
+		)
+		client = attempt
 	}
+	b := &BasicCoordination{
+		logger:         c.Logger,
+		coordinatee:    c.Coordinatee,
+		client:         client,
+		attempt:        attempt,
+		closeCh:        make(chan struct{}),
+		sendAcks:       c.SendAcks,
+		initiator:      c.Initiator,
+		direction:      c.Direction,
+		challengeOwner: c.challengeOwner,
+	}
+	attempt.setObserver(c.attemptObserver)
+	attempt.setLifecycle(c.attemptLifecycle)
 
 	c.Coordinatee.SetNodeCallback(func(node *Node) {
 		pn, err := NodeToProto(node)
@@ -192,17 +652,22 @@ func (c *BasicCoordinationController) NewCoordination(client CoordinatorClient) 
 			b.SendErr(err)
 			return
 		}
-		b.Lock()
-		defer b.Unlock()
+		b.mu.Lock()
 		if b.closed {
+			b.mu.Unlock()
 			b.logger.Debug(context.Background(), "ignored node update because coordination is closed")
 			return
 		}
+		b.mu.Unlock()
 		err = b.client.Send(&proto.CoordinateRequest{UpdateSelf: &proto.CoordinateRequest_UpdateSelf{Node: pn}})
 		if err != nil {
 			b.SendErr(xerrors.Errorf("write: %w", err))
 		}
 	})
+	if b.challengeOwner != nil {
+		b.challengeDone = make(chan struct{})
+		go b.challengeLoop()
+	}
 	go b.respLoop()
 
 	return b
@@ -216,50 +681,61 @@ func (c *BasicCoordinationController) NewCoordination(client CoordinatorClient) 
 // It does *not* handle adding any Tunnels, but these can be handled by composing
 // BasicCoordinationController with a more advanced controller.
 type BasicCoordination struct {
-	sync.Mutex
-	closed       bool
-	errChan      chan error
-	coordinatee  Coordinatee
-	logger       slog.Logger
-	client       CoordinatorClient
-	respLoopDone chan struct{}
-	sendAcks     bool
-	initiator    codersdk.DisconnectInitiator
-	direction    codersdk.ConnectionDirection
+	mu             sync.Mutex
+	closed         bool
+	coordinatee    Coordinatee
+	logger         slog.Logger
+	client         CoordinatorClient
+	attempt        *coordinationAttempt
+	closeCh        chan struct{}
+	challengeDone  chan struct{}
+	sendAcks       bool
+	initiator      codersdk.DisconnectInitiator
+	direction      codersdk.ConnectionDirection
+	challengeOwner AuthorityChallengeOwner
 }
 
-// CloseClient forcibly closes the underlying coordinator client connection
-// without sending a graceful Disconnect message. Use this when you need to
-// tear down the connection immediately, for example after a send error.
+// CloseClient aborts the attempt without sending a graceful Disconnect. The
+// Controller closes the shared transport, while standalone users close the
+// coordinate stream available to them.
 func (c *BasicCoordination) CloseClient() error {
-	return c.client.Close()
+	c.attempt.Abort(ErrCoordinationAttemptClosed)
+	return nil
 }
 
-// SendRequest sends a coordinate request on the client connection, holding
-// the coordination lock to prevent concurrent writes on the dRPC stream.
+// SendRequest sends a coordinate request through the attempt's sole write
+// serializer and whole-send watchdog.
 func (c *BasicCoordination) SendRequest(req *proto.CoordinateRequest) error {
-	c.Lock()
-	defer c.Unlock()
+	c.mu.Lock()
 	if c.closed {
+		c.mu.Unlock()
 		return xerrors.New("coordination is closed")
 	}
+	c.mu.Unlock()
 	return c.client.Send(req)
 }
 
-// Close the coordination gracefully. If the context expires before the remote API server has hung
-// up on us, we forcibly close the Client connection.
+// Close closes coordination gracefully. If the context expires before the
+// remote API server hangs up, it escalates to the attempt's hard closer and
+// waits for response cleanup.
 func (c *BasicCoordination) Close(ctx context.Context) (retErr error) {
-	c.Lock()
+	c.mu.Lock()
 	if c.closed {
-		c.Unlock()
+		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
+	close(c.closeCh)
+	c.mu.Unlock()
+
+	if !c.attempt.startGraceful() {
+		<-c.attempt.doneCh
+		return c.attempt.resultError()
+	}
 	err := c.client.Send(&proto.CoordinateRequest{Disconnect: &proto.CoordinateRequest_Disconnect{}})
-	c.Unlock()
-	if err != nil && !xerrors.Is(err, io.EOF) {
+	c.attempt.gracefulSendFinished(err)
+	if err != nil {
 		reason := codersdk.DisconnectReasonNetworkError
-		// Log but don't return early; we must still clean up below.
 		c.logger.Warn(context.Background(), "failed to send disconnect",
 			c.direction.SlogField(),
 			reason.SlogExpectedField(),
@@ -269,29 +745,32 @@ func (c *BasicCoordination) Close(ctx context.Context) (retErr error) {
 		)
 		retErr = xerrors.Errorf("send disconnect: %w", err)
 	} else {
-		reason := codersdk.DisconnectReasonGraceful
-		c.logger.Debug(context.Background(), "sent disconnect",
+		c.logger.Debug(context.Background(), "submitted disconnect",
 			c.direction.SlogField(),
-			reason.SlogExpectedField(),
-			reason.SlogField(),
 			c.initiator.SlogField(),
 		)
 	}
 
-	// We shouldn't just close the protocol right away, because the way dRPC streams work is
-	// that if you close them, that could take effect immediately, even before the Disconnect
-	// message is processed. Coordinators are supposed to hang up on us once they get a
-	// Disconnect message, so we should wait around for that until the context expires.
 	select {
-	case <-c.respLoopDone:
-		reason := codersdk.DisconnectReasonGraceful
-		c.logger.Debug(ctx, "responses closed after disconnect",
-			c.direction.SlogField(),
-			reason.SlogExpectedField(),
-			reason.SlogField(),
-			c.initiator.SlogField(),
-		)
-		return retErr
+	case <-c.attempt.doneCh:
+		result := c.attempt.resultValue()
+		if result.Kind == CoordinationAttemptResultGraceful {
+			reason := codersdk.DisconnectReasonGraceful
+			c.logger.Debug(ctx, "responses closed after disconnect",
+				c.direction.SlogField(),
+				reason.SlogExpectedField(),
+				reason.SlogField(),
+				c.initiator.SlogField(),
+			)
+		} else {
+			c.logger.Warn(ctx, "coordination ended after disconnect submission",
+				c.direction.SlogField(),
+				c.initiator.SlogField(),
+				slog.F("coordination_result", result.Kind),
+				slog.Error(result.Err),
+			)
+		}
+		return errors.Join(retErr, result.Err)
 	case <-ctx.Done():
 		reason := codersdk.DisconnectReasonNetworkError
 		c.logger.Warn(ctx, "context expired while waiting for coordinate responses to close",
@@ -302,28 +781,20 @@ func (c *BasicCoordination) Close(ctx context.Context) (retErr error) {
 			codersdk.SlogDisconnectDetail("context expired before coordinator hung up"),
 		)
 	}
-	// forcefully close the stream
-	protoErr := c.client.Close()
-	<-c.respLoopDone
-	if retErr == nil {
-		retErr = protoErr
-	}
-	return retErr
+	c.attempt.Abort(ErrCoordinationShutdownTimeout)
+	<-c.attempt.doneCh
+	return errors.Join(retErr, c.attempt.resultError())
 }
 
 // Wait for the Coordination to complete
 func (c *BasicCoordination) Wait() <-chan error {
-	return c.errChan
+	return c.attempt.Wait()
 }
 
-// SendErr is not part of the CloserWaiter interface, and is intended to be called internally, or
-// by Controllers that use BasicCoordinationController in composition.  It triggers Wait() to
-// report the error if an error has not already been reported.
+// SendErr aborts the current attempt. Wait reports the terminal error only
+// after response cleanup and peer-loss publication complete.
 func (c *BasicCoordination) SendErr(err error) {
-	select {
-	case c.errChan <- err:
-	default:
-	}
+	c.attempt.Abort(err)
 }
 
 func (c *BasicCoordination) respLoop() {
@@ -333,15 +804,18 @@ func (c *BasicCoordination) respLoop() {
 			c.logger.Debug(context.Background(),
 				"failed to close coordinate client after respLoop exit", slog.Error(cErr))
 		}
+		if c.challengeDone != nil {
+			<-c.challengeDone
+		}
 		c.coordinatee.SetAllPeersLost()
-		close(c.respLoopDone)
+		c.attempt.responseJoined()
 	}()
 	for {
 		resp, err := c.client.Recv()
 		if err != nil {
 			c.logger.Debug(context.Background(),
 				"failed to read from protocol", slog.Error(err))
-			c.SendErr(xerrors.Errorf("read: %w", err))
+			c.attempt.responseTerminated(xerrors.Errorf("read: %w", err))
 			return
 		}
 
@@ -355,11 +829,14 @@ func (c *BasicCoordination) respLoop() {
 					"coordination protocol error", slog.F("error", resp.Error))
 			}
 		}
+		if snapshot := resp.GetAuthoritySnapshot(); snapshot != nil && c.challengeOwner != nil {
+			_ = c.challengeOwner.ApplyAuthoritySnapshot(snapshot)
+		}
 
 		err = c.coordinatee.UpdatePeers(resp.GetPeerUpdates())
 		if err != nil {
 			c.logger.Debug(context.Background(), "failed to update peers", slog.Error(err))
-			c.SendErr(xerrors.Errorf("update peers: %w", err))
+			c.attempt.responseTerminated(xerrors.Errorf("update peers: %w", err))
 			return
 		}
 
@@ -384,10 +861,76 @@ func (c *BasicCoordination) respLoop() {
 				if err != nil {
 					c.logger.Debug(context.Background(),
 						"failed to send ready for handshake", slog.Error(err))
-					c.SendErr(xerrors.Errorf("send: %w", err))
+					c.attempt.responseTerminated(xerrors.Errorf("send: %w", err))
 					return
 				}
 			}
+		}
+	}
+}
+
+func (c *BasicCoordination) challengeLoop() {
+	defer close(c.challengeDone)
+	var sends sync.WaitGroup
+	defer sends.Wait()
+	stopped := func() bool {
+		select {
+		case <-c.closeCh:
+			return true
+		case <-c.attempt.abortCh:
+			return true
+		default:
+			return false
+		}
+	}
+	create := func() (*proto.CoordinateRequest_AuthorityChallenge, bool) {
+		if stopped() {
+			return nil, false
+		}
+		challenge, err := c.challengeOwner.CreateAuthorityChallenge()
+		if err != nil {
+			if !stopped() {
+				c.SendErr(xerrors.Errorf("create authority challenge: %w", err))
+			}
+			return nil, false
+		}
+		return challenge, true
+	}
+	// Each cadence launches independently so its whole-send watchdog includes
+	// time behind an earlier send. Waiting here would move the second challenge
+	// beyond the initial-snapshot deadline derived by the authority owner.
+	send := func(challenge *proto.CoordinateRequest_AuthorityChallenge) {
+		sends.Go(func() {
+			err := c.SendRequest(&proto.CoordinateRequest{AuthorityChallenge: challenge})
+			if err != nil && !stopped() {
+				c.SendErr(xerrors.Errorf("send authority challenge: %w", err))
+			}
+		})
+	}
+
+	challenge, ok := create()
+	if !ok {
+		return
+	}
+	ticker := c.attempt.clock.NewTicker(
+		AuthorityChallengeCadence,
+		"coordinationAttempt",
+		"authorityChallenge",
+	)
+	defer ticker.Stop()
+	send(challenge)
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-c.attempt.abortCh:
+			return
+		case <-ticker.C:
+			challenge, ok := create()
+			if !ok {
+				return
+			}
+			send(challenge)
 		}
 	}
 }
@@ -430,14 +973,6 @@ func (c *TunnelSrcCoordController) New(client CoordinatorClient) CloserWaiter {
 		if err != nil {
 			b.SendErr(err)
 			c.coordination = nil
-			cErr := client.Close()
-			if cErr != nil {
-				c.Logger.Debug(
-					context.Background(),
-					"failed to close coordinator client after add tunnel failure",
-					slog.Error(cErr),
-				)
-			}
 			break
 		}
 	}
@@ -458,12 +993,6 @@ func (c *TunnelSrcCoordController) AddDestination(dest uuid.UUID) {
 		})
 	if err != nil {
 		c.coordination.SendErr(err)
-		cErr := c.coordination.client.Close() // close the client so we don't gracefully disconnect
-		if cErr != nil {
-			c.Logger.Debug(context.Background(),
-				"failed to close coordinator client after add tunnel failure",
-				slog.Error(cErr))
-		}
 		c.coordination = nil
 	}
 }
@@ -481,12 +1010,6 @@ func (c *TunnelSrcCoordController) RemoveDestination(dest uuid.UUID) {
 		})
 	if err != nil {
 		c.coordination.SendErr(err)
-		cErr := c.coordination.client.Close() // close the client so we don't gracefully disconnect
-		if cErr != nil {
-			c.Logger.Debug(context.Background(),
-				"failed to close coordinator client after remove tunnel failure",
-				slog.Error(cErr))
-		}
 		c.coordination = nil
 	}
 }
@@ -512,12 +1035,6 @@ func (c *TunnelSrcCoordController) SyncDestinations(destinations []uuid.UUID) {
 	defer func() {
 		if err != nil {
 			c.coordination.SendErr(err)
-			cErr := c.coordination.client.Close() // don't gracefully disconnect
-			if cErr != nil {
-				c.Logger.Debug(context.Background(),
-					"failed to close coordinator client during sync destinations",
-					slog.Error(cErr))
-			}
 			c.coordination = nil
 		}
 	}()
@@ -542,18 +1059,55 @@ func (c *TunnelSrcCoordController) SyncDestinations(destinations []uuid.UUID) {
 	}
 }
 
-// NewAgentCoordinationController creates a CoordinationController for Coder Agents, which never
-// create tunnels and always send ReadyToHandshake acknowledgements.
+// AgentCoordinationControllerOption configures optional agent coordination
+// behavior without changing existing callers.
+type AgentCoordinationControllerOption func(*BasicCoordinationController)
+
+// WithCoordinationAttemptLifecycle configures attempt boundary callbacks.
+func WithCoordinationAttemptLifecycle(
+	lifecycle CoordinationAttemptLifecycle,
+) AgentCoordinationControllerOption {
+	return func(controller *BasicCoordinationController) {
+		controller.attemptLifecycle = lifecycle
+	}
+}
+
+// WithAuthorityChallengeOwner enables immediate and periodic authority
+// challenges and ordered snapshot delivery.
+func WithAuthorityChallengeOwner(owner AuthorityChallengeOwner) AgentCoordinationControllerOption {
+	return func(controller *BasicCoordinationController) {
+		controller.challengeOwner = owner
+	}
+}
+
+// WithCoordinationAttemptObserver configures typed attempt result delivery.
+func WithCoordinationAttemptObserver(
+	observer CoordinationAttemptObserver,
+) AgentCoordinationControllerOption {
+	return func(controller *BasicCoordinationController) {
+		controller.attemptObserver = observer
+	}
+}
+
+// NewAgentCoordinationController creates a CoordinationController for Coder
+// Agents, which never create tunnels and always send ReadyToHandshake
+// acknowledgements.
 func NewAgentCoordinationController(
-	logger slog.Logger, coordinatee Coordinatee,
+	logger slog.Logger,
+	coordinatee Coordinatee,
+	options ...AgentCoordinationControllerOption,
 ) CoordinationController {
-	return &BasicCoordinationController{
+	controller := &BasicCoordinationController{
 		Logger:      logger,
 		Coordinatee: coordinatee,
 		SendAcks:    true,
 		Initiator:   codersdk.DisconnectInitiatorAgent,
 		Direction:   codersdk.ConnectionDirectionServerToAgent,
 	}
+	for _, option := range options {
+		option(controller)
+	}
+	return controller
 }
 
 type inMemoryCoordClient struct {
@@ -1594,6 +2148,9 @@ func (c *Controller) Run(ctx context.Context) {
 // configured controllers. These checks will fail if the dialer is incompatible with the set of
 // controllers, or not configured correctly with respect to Tailnet API version.
 func (c *Controller) precheckClientsAndControllers(clients ControlProtocolClients) error {
+	if clients.Closer == nil {
+		return xerrors.New("missing shared control protocol closer")
+	}
 	if clients.Coordinator == nil && c.CoordCtrl != nil {
 		return xerrors.New("missing Coordinator client; have controller")
 	}
@@ -1620,18 +2177,15 @@ func (c *Controller) precheckClientsAndControllers(clients ControlProtocolClient
 // appropriate). We typically multiplex all RPCs over the same websocket, so we want them to share
 // the same fate.
 func (c *Controller) runControllersOnce(clients ControlProtocolClients) {
-	// clients.Closer.Close should nominally be idempotent, but let's not press our luck
-	closeOnce := sync.Once{}
+	sharedCloser := newControlProtocolCloser(clients.Closer)
 	closeClients := func() {
-		closeOnce.Do(func() {
-			closeErr := clients.Closer.Close()
-			if closeErr != nil &&
-				!xerrors.Is(closeErr, io.EOF) &&
-				!xerrors.Is(closeErr, context.Canceled) &&
-				!xerrors.Is(closeErr, context.DeadlineExceeded) {
-				c.logger.Error(c.ctx, "error closing tailnet clients", slog.Error(closeErr))
-			}
-		})
+		closeErr := sharedCloser.Close()
+		if closeErr != nil &&
+			!xerrors.Is(closeErr, io.EOF) &&
+			!xerrors.Is(closeErr, context.Canceled) &&
+			!xerrors.Is(closeErr, context.DeadlineExceeded) {
+			c.logger.Error(c.ctx, "error closing tailnet clients", slog.Error(closeErr))
+		}
 	}
 	defer closeClients()
 
@@ -1645,7 +2199,7 @@ func (c *Controller) runControllersOnce(clients ControlProtocolClients) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c.coordinate(clients.Coordinator)
+			c.coordinate(clients.Coordinator, sharedCloser)
 			if c.ctx.Err() == nil {
 				// Main context is still active, but our coordination exited, due to some error.
 				// Close down all the rest of the clients so we'll exit and retry.
@@ -1700,14 +2254,24 @@ func (c *Controller) runControllersOnce(clients ControlProtocolClients) {
 	wg.Wait()
 }
 
-func (c *Controller) coordinate(client CoordinatorClient) {
+func (c *Controller) coordinate(client CoordinatorClient, sharedCloser io.Closer) {
+	attempt := newCoordinationAttempt(
+		client,
+		sharedCloser,
+		c.clock,
+		CoordinateSendWatchdog,
+	)
+	stopEscalation := context.AfterFunc(c.gracefulCtx, func() {
+		attempt.Abort(ErrCoordinationShutdownTimeout)
+	})
+	defer stopEscalation()
 	defer func() {
-		cErr := client.Close()
+		cErr := attempt.Close()
 		if cErr != nil {
 			c.logger.Debug(c.ctx, "error closing Coordinate RPC", slog.Error(cErr))
 		}
 	}()
-	coordination := c.CoordCtrl.New(client)
+	coordination := c.CoordCtrl.New(attempt)
 	c.logger.Debug(c.ctx, "serving coordinator")
 	select {
 	case <-c.ctx.Done():

@@ -123,8 +123,19 @@ func (s *ClientService) ServeClient(ctx context.Context, version string, conn ne
 }
 
 func (s ClientService) ServeConnV2(ctx context.Context, conn net.Conn, streamID StreamID) error {
-	config := yamux.DefaultConfig()
-	config.LogOutput = io.Discard
+	return s.serveConnV2WithTimings(ctx, conn, streamID, defaultControlYamuxTimings())
+}
+
+func (s ClientService) serveConnV2WithTimings(
+	ctx context.Context,
+	conn net.Conn,
+	streamID StreamID,
+	timings controlYamuxTimings,
+) error {
+	config, err := newControlYamuxConfig(timings, io.Discard, nil)
+	if err != nil {
+		return err
+	}
 	session, err := yamux.Server(conn, config)
 	if err != nil {
 		return xerrors.Errorf("yamux init failed: %w", err)

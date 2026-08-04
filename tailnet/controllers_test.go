@@ -302,9 +302,6 @@ func TestTunnelSrcCoordController_RemoveDestination_Error(t *testing.T) {
 	// shut down
 	respCall := testutil.TryReceive(ctx, t, client1.resps)
 	testutil.RequireSend(ctx, t, respCall.err, io.EOF)
-	// triggers second close call
-	closeCall = testutil.TryReceive(ctx, t, client1.close)
-	testutil.RequireSend(ctx, t, closeCall, nil)
 	err := testutil.TryReceive(ctx, t, cw1.Wait())
 	require.ErrorIs(t, err, theErr)
 }
@@ -394,9 +391,6 @@ func TestTunnelSrcCoordController_AddDestination_Error(t *testing.T) {
 	// close the resps, since the client has closed
 	resp := testutil.TryReceive(ctx, t, client1.resps)
 	testutil.RequireSend(ctx, t, resp.err, net.ErrClosed)
-	// this triggers a second Close() call on the client
-	closeCall = testutil.TryReceive(ctx, t, client1.close)
-	testutil.RequireSend(ctx, t, closeCall, nil)
 
 	err := testutil.TryReceive(ctx, t, cw1.Wait())
 	require.ErrorIs(t, err, theErr)
