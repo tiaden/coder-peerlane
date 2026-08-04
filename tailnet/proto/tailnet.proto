@@ -88,6 +88,11 @@ message CoordinateRequest {
 		bytes id = 1;
 	}
 	repeated ReadyForHandshake ready_for_handshake = 5;
+
+	message AuthorityChallenge {
+		bytes nonce = 1;
+	}
+	AuthorityChallenge authority_challenge = 6;
 }
 
 message CoordinateResponse {
@@ -108,6 +113,12 @@ message CoordinateResponse {
 	}
 	repeated PeerUpdate peer_updates = 1;
 	string error = 2;
+
+	message AuthoritySnapshot {
+		bytes nonce = 1;
+		repeated bytes peer_ids = 2;
+	}
+	AuthoritySnapshot authority_snapshot = 3;
 }
 
 message IPFields {

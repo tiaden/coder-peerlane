@@ -1,12 +1,14 @@
 package tailnet
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"html/template"
 	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,6 +30,9 @@ const (
 	CloseErrOverwritten      = "peer ID overwritten by new connection"
 	CloseErrCoordinatorClose = "coordinator closed"
 	ReadyForHandshakeError   = "ready for handshake error"
+	// AuthorityChallengeNonceSize is the required authority challenge nonce
+	// length in bytes.
+	AuthorityChallengeNonceSize = 32
 )
 
 // Coordinator exchanges nodes with agents to establish connections.
@@ -48,6 +53,12 @@ type CoordinatorV2 interface {
 	Node(id uuid.UUID) *Node
 	Close() error
 	Coordinate(ctx context.Context, id uuid.UUID, name string, a CoordinateeAuth) (chan<- *proto.CoordinateRequest, <-chan *proto.CoordinateResponse)
+}
+
+// CoordinatorPeerRemover is an optional coordinator capability for removing
+// a peer immediately with a DISCONNECTED update.
+type CoordinatorPeerRemover interface {
+	RemovePeer(id uuid.UUID) error
 }
 
 // Node represents a node in the network.
@@ -137,6 +148,11 @@ type coordinator struct {
 	wg         sync.WaitGroup
 	closedChan chan struct{}
 }
+
+var (
+	_ CoordinatorV2          = (*coordinator)(nil)
+	_ CoordinatorPeerRemover = (*coordinator)(nil)
+)
 
 func (c *coordinator) Coordinate(
 	ctx context.Context, id uuid.UUID, name string, a CoordinateeAuth,
@@ -248,6 +264,11 @@ func (c *core) handleRequest(ctx context.Context, p *peer, req *proto.Coordinate
 	if err := pr.auth.Authorize(ctx, req); err != nil {
 		return AuthorizationError{Wrapped: err}
 	}
+	if challenge := req.GetAuthorityChallenge(); challenge != nil {
+		if err := c.handleAuthorityChallengeLocked(pr, challenge); err != nil {
+			return xerrors.Errorf("handle authority challenge: %w", err)
+		}
+	}
 
 	if req.UpdateSelf != nil {
 		err := c.nodeUpdateLocked(p, req.UpdateSelf.Node)
@@ -298,6 +319,42 @@ func (c *core) handleRequest(ctx context.Context, p *peer, req *proto.Coordinate
 		}
 	}
 	return nil
+}
+
+func (c *core) handleAuthorityChallengeLocked(
+	p *peer,
+	challenge *proto.CoordinateRequest_AuthorityChallenge,
+) error {
+	if len(challenge.Nonce) != AuthorityChallengeNonceSize {
+		return xerrors.Errorf(
+			"authority challenge nonce must be exactly %d bytes, got %d",
+			AuthorityChallengeNonceSize,
+			len(challenge.Nonce),
+		)
+	}
+
+	peerIDs := c.tunnels.findTunnelPeers(p.id)
+	slices.SortFunc(peerIDs, func(a, b uuid.UUID) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	snapshot := &proto.CoordinateResponse_AuthoritySnapshot{
+		Nonce: bytes.Clone(challenge.Nonce),
+	}
+	for _, id := range peerIDs {
+		other, ok := c.peers[id]
+		if !ok || other.node == nil {
+			continue
+		}
+		snapshot.PeerIds = append(snapshot.PeerIds, UUIDToByteSlice(id))
+	}
+
+	select {
+	case p.resps <- &proto.CoordinateResponse{AuthoritySnapshot: snapshot}:
+		p.lastWrite = time.Now()
+		return nil
+	default:
+		return ErrWouldBlock
+	}
 }
 
 func (c *core) handleReadyForHandshakeLocked(src *peer, rfhs []*proto.CoordinateRequest_ReadyForHandshake) error {
@@ -470,6 +527,21 @@ func (c *core) lostPeer(p *peer, closeErr string) error {
 		return ErrAlreadyRemoved
 	}
 	c.removePeerLocked(p.id, proto.CoordinateResponse_PeerUpdate_LOST, "lost", closeErr)
+	return nil
+}
+
+// RemovePeer removes a peer with a DISCONNECTED update. It returns
+// ErrAlreadyRemoved when the peer is no longer present.
+func (c *coordinator) RemovePeer(id uuid.UUID) error {
+	c.core.mutex.Lock()
+	defer c.core.mutex.Unlock()
+	if c.core.closed {
+		return ErrClosed
+	}
+	if _, ok := c.core.peers[id]; !ok {
+		return ErrAlreadyRemoved
+	}
+	c.core.removePeerLocked(id, proto.CoordinateResponse_PeerUpdate_DISCONNECTED, "forced removal", "")
 	return nil
 }
 
