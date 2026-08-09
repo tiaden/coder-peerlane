@@ -122,6 +122,12 @@ func init() {
 	envknob.Setenv("TS_DEBUG_TRIM_WIREGUARD", "false")
 }
 
+// UDPFlowOwner optionally takes ownership of one inbound connected UDP flow.
+// Returning intercept false leaves the flow to the normal host-forward path.
+// Returning intercept true prevents host forwarding and gives conn to handler;
+// a nil handler drops the flow.
+type UDPFlowOwner func(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool)
+
 type Options struct {
 	ID         uuid.UUID
 	Addresses  []netip.Prefix
@@ -172,6 +178,13 @@ type Options struct {
 	// Conn.Listen are not affected. A nil filter forwards everything,
 	// preserving the previous behavior.
 	HostForwardFilter func(network string, src, dst netip.AddrPort) bool
+
+	// UDPFlowOwner, when set on a Conn running in netstack mode (no TUNDev),
+	// is consulted before HostForwardFilter for each inbound UDP flow. It lets
+	// an embedder own selected connected flows while unmatched flows retain the
+	// existing host-forward behavior. The callback must not block. A nil owner
+	// preserves existing behavior.
+	UDPFlowOwner UDPFlowOwner
 
 	// PeerTrafficGate, when set, synchronously filters decrypted inbound,
 	// ordinary outbound, and internally injected outbound peer application
@@ -390,6 +403,7 @@ func NewConn(options *Options) (conn *Conn, err error) {
 		tunDevice:         tunDevice,
 		netStack:          netStack,
 		hostForwardFilter: options.HostForwardFilter,
+		udpFlowOwner:      options.UDPFlowOwner,
 		wireguardMonitor:  options.WireguardMonitor,
 		wireguardRouter: &router.Config{
 			LocalAddrs: options.Addresses,
@@ -581,6 +595,7 @@ type Conn struct {
 	nodeUpdater       *nodeUpdater
 	netStack          *netstack.Impl
 	hostForwardFilter func(network string, src, dst netip.AddrPort) bool
+	udpFlowOwner      UDPFlowOwner
 	magicConn         *magicsock.Conn
 	wireguardMonitor  *netmon.Monitor
 	wireguardRouter   *router.Config
@@ -947,11 +962,16 @@ func (c *Conn) forwardTCP(src, dst netip.AddrPort) (handler func(net.Conn), opts
 }
 
 // forwardUDP is the netstack GetUDPHandlerForFlow hook. Netstack would
-// otherwise forward every inbound UDP flow without an in-netstack listener
-// to the same port on the local host; the filter lets embedders restrict
-// that the same way forwardTCP restricts TCP. Returning intercept with a
-// nil handler makes netstack drop the flow.
+// otherwise forward every inbound UDP flow to the same port on the local
+// host. A generic owner gets first refusal; unmatched flows retain the filter
+// behavior used by forwardTCP. Returning intercept with a nil handler makes
+// netstack drop the flow.
 func (c *Conn) forwardUDP(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
+	if c.udpFlowOwner != nil {
+		if handler, intercept := c.udpFlowOwner(src, dst); intercept {
+			return handler, true
+		}
+	}
 	if c.hostForwardFilter != nil && !c.hostForwardFilter("udp", src, dst) {
 		c.logger.Named("udp").Debug(context.Background(), "dropped inbound udp flow to filtered host port",
 			slog.F("src", src.String()), slog.F("dst", dst.String()))
